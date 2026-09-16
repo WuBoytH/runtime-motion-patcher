@@ -24,12 +24,52 @@ extern "C" {
         cb: extern "C" fn(Hash40, *mut u8, usize, &mut usize) -> bool,
     ) -> bool;
     fn arcrop_load_file(hash: Hash40, buf: *mut u8, buf_len: usize, out_size: &mut usize) -> bool;
+    fn arcrop_get_decompressed_size(hash: Hash40, out_size: &mut usize) -> bool;
     fn initial_loading(ctx: &skyline::hooks::InlineCtx);
 }
 
 static MAP: Lazy<RwLock<HashMap<Hash40, Arc<PathBuf>>>> = Lazy::new(|| RwLock::new(HashMap::new()));
 static DATA_MAP: Lazy<RwLock<HashMap<Hash40, Arc<MList>>>> =
     Lazy::new(|| RwLock::new(HashMap::new()));
+
+/// Used when the vanilla size of a motion list cannot be looked up, e.g. a costume slot that only exists in mods.
+/// The largest vanilla motion list is well under this.
+const FALLBACK_BASE_SIZE: usize = 0x20000;
+/// Fixed headroom on top of the computed bound.
+const SIZE_SLACK: usize = 0x100;
+
+/// Upper bound on how many bytes applying `patch` can add to a motion list.
+///
+/// A patch entry touches at most one motion, so the worst case is a brand new motion carrying everything the
+/// patch specifies: name and game script hashes, flags, blend frames, animation count, section size, up to three
+/// animations (hash plus one byte each), alignment padding, the scripts and the extra block.
+fn patch_growth(patch: &BTreeMap<Hash40, MotionPatch>) -> usize {
+    patch
+        .values()
+        .filter(|entry| !entry.remove)
+        .map(|entry| {
+            const FIXED: usize = 8 + 8 + 2 + 1 + 1 + 4 + 3 + 4;
+            const ANIMATIONS: usize = 3 * 9;
+            let scripts = entry.scripts.as_ref().map_or(0, |s| s.len()) * 8;
+            FIXED + ANIMATIONS + scripts
+        })
+        .sum()
+}
+
+fn vanilla_size(hash: Hash40) -> Option<usize> {
+    let mut size = 0usize;
+    unsafe { arcrop_get_decompressed_size(hash, &mut size) }.then_some(size).filter(|s| *s != 0)
+}
+
+/// Buffer the game must reserve for the motion list at `hash`. When caching is on every costume is served from
+/// the patched c00 list, so the c00 vanilla size is taken into account as well.
+fn buffer_size_for(hash: Hash40, c00_size: Option<usize>, growth: usize) -> usize {
+    let base = vanilla_size(hash)
+        .or(c00_size)
+        .unwrap_or(FALLBACK_BASE_SIZE)
+        .max(c00_size.unwrap_or(0));
+    (base + growth + SIZE_SLACK).next_multiple_of(0x10)
+}
 
 fn check_only_body(path: &str) {
     let root = Path::new(path);
@@ -95,6 +135,26 @@ fn install_for_all_costumes(path: PathBuf) {
 
     let defaults = ["c00", "c01", "c02", "c03", "c04", "c05", "c06", "c07"];
 
+    // Reserve only what the patched list can actually grow to instead of a flat 5 MiB per costume: the game
+    // allocates the registered size for every motion list it loads, and a match can load a dozen of them.
+    let growth = match std::fs::read_to_string(path.as_path()) {
+        Ok(yaml) => match serde_yaml::from_str::<BTreeMap<Hash40, MotionPatch>>(&yaml) {
+            Ok(patch) => patch_growth(&patch),
+            Err(err) => {
+                println!("[runtime-motion-patcher] Could not parse {}: {}", path.display(), err);
+                FALLBACK_BASE_SIZE
+            }
+        },
+        Err(err) => {
+            println!("[runtime-motion-patcher] Could not read {}: {}", path.display(), err);
+            FALLBACK_BASE_SIZE
+        }
+    };
+    let c00_size = {
+        let c00 = parent.join("c00").join("motion_list.bin");
+        vanilla_size(Hash40::new(c00.to_str().unwrap().strip_prefix("mods:/").unwrap()))
+    };
+
     for name in defaults.iter() {
         let entry = parent.join(name);
         let mlist_path = entry.join("motion_list.bin");
@@ -102,7 +162,7 @@ fn install_for_all_costumes(path: PathBuf) {
 
         map.insert(hash, path.clone());
         unsafe {
-            arcrop_register_callback(hash, 5 * 1024 * 1024, callback);
+            arcrop_register_callback(hash, buffer_size_for(hash, c00_size, growth), callback);
 
             if USE_CACHE {
                 let data = if let Some(data) = data.as_ref() {
@@ -143,7 +203,7 @@ fn install_for_all_costumes(path: PathBuf) {
 
         map.insert(hash, path.clone());
         unsafe {
-            arcrop_register_callback(hash, 5 * 1024 * 1024, callback);
+            arcrop_register_callback(hash, buffer_size_for(hash, c00_size, growth), callback);
 
             if USE_CACHE {
                 let data = if let Some(data) = data.as_ref() {
@@ -212,7 +272,12 @@ extern "C" fn callback(hash: Hash40, ptr: *mut u8, size: usize, out_size: &mut u
         println!("Writing new took {}s", time.elapsed().as_secs_f32());
         let data = data.into_inner();
         if data.len() > size {
-            panic!("Motion list too big!!");
+            panic!(
+                "Patched motion list {} is {:#x} bytes but only {:#x} were reserved",
+                hash,
+                data.len(),
+                size
+            );
         }
 
         let slice = std::slice::from_raw_parts_mut(ptr, data.len());
