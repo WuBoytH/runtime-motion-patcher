@@ -185,6 +185,13 @@ fn install_for_all_costumes(path: PathBuf) {
         }
     }
 
+    let c00_list = data.clone().or_else(|| {
+        let c00 = Path::new("arc:/")
+            .join(parent.strip_prefix("mods:/").unwrap())
+            .join("c00/motion_list.bin");
+        motion_lib::open(c00).ok().map(Arc::new)
+    });
+
     for entry in WalkDir::new(parent).min_depth(1).max_depth(1) {
         let Ok(entry) = entry else {
             continue;
@@ -199,6 +206,14 @@ fn install_for_all_costumes(path: PathBuf) {
         }
 
         let mlist_path = entry.path().join("motion_list.bin");
+
+        if let (Ok(own), Some(c00)) = (motion_lib::open(&mlist_path), c00_list.as_ref()) {
+            if own.list != c00.list {
+                println!("[runtime-motion-patcher] {} has its own motions, not patching it", mlist_path.display());
+                continue;
+            }
+        }
+
         let hash = Hash40::new(mlist_path.to_str().unwrap().strip_prefix("mods:/").unwrap());
 
         map.insert(hash, path.clone());
