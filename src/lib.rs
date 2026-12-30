@@ -31,6 +31,14 @@ extern "C" {
 static MAP: Lazy<RwLock<HashMap<Hash40, Arc<PathBuf>>>> = Lazy::new(|| RwLock::new(HashMap::new()));
 static DATA_MAP: Lazy<RwLock<HashMap<Hash40, Arc<MList>>>> =
     Lazy::new(|| RwLock::new(HashMap::new()));
+/// Map of slots with their own moveset and the motions that should be patched.
+/// Slots without their own moveset aren't in this map, so they
+/// get the whole patch.
+static MOVESET_MOTIONS: Lazy<RwLock<HashMap<Hash40, Vec<Hash40>>>> = Lazy::new(|| RwLock::new(HashMap::new()));
+
+/// Motions that should be patched even in slots with their own moveset, unless
+/// the moveset's version of the motion differs from vanilla c00.
+static mut SHARED_MOTIONS: &[&str] = &[];
 
 /// Used when the vanilla size of a motion list cannot be looked up, e.g. a costume slot that only exists in mods.
 /// The largest vanilla motion list is well under this.
@@ -61,8 +69,10 @@ fn vanilla_size(hash: Hash40) -> Option<usize> {
     unsafe { arcrop_get_decompressed_size(hash, &mut size) }.then_some(size).filter(|s| *s != 0)
 }
 
-/// Buffer the game must reserve for the motion list at `hash`. When caching is on every costume is served from
-/// the patched c00 list, so the c00 vanilla size is taken into account as well.
+/// Buffer the game must reserve for the motion list at `hash`. When caching is on every costume
+/// without its own moveset is served from the patched c00 list, so the c00 vanilla size is taken
+/// into account as well. For a slot with its own moveset, `c00_size` is the larger of the c00 size
+/// and the size of the slot's own list.
 fn buffer_size_for(hash: Hash40, c00_size: Option<usize>, growth: usize) -> usize {
     let base = vanilla_size(hash)
         .or(c00_size)
@@ -207,14 +217,29 @@ fn install_for_all_costumes(path: PathBuf) {
 
         let mlist_path = entry.path().join("motion_list.bin");
 
+        let hash = Hash40::new(mlist_path.to_str().unwrap().strip_prefix("mods:/").unwrap());
+
         if let (Ok(own), Some(c00)) = (motion_lib::open(&mlist_path), c00_list.as_ref()) {
             if own.list != c00.list {
-                println!("[runtime-motion-patcher] {} has its own motions, not patching it", mlist_path.display());
+                println!("[runtime-motion-patcher] {} has its own motions, only patching shared ones", mlist_path.display());
+
+                // Keep any motions the mod has changed
+                let motions = unsafe { SHARED_MOTIONS }
+                    .iter()
+                    .map(|name| Hash40::new(name))
+                    .filter(|motion| own.list.get(motion) == c00.list.get(motion))
+                    .collect();
+                let own_size = std::fs::read(&mlist_path).ok().map(|file| file.len());
+
+                map.insert(hash, path.clone());
+                data_map.insert(hash, Arc::new(own));
+                MOVESET_MOTIONS.write().insert(hash, motions);
+                unsafe {
+                    arcrop_register_callback(hash, buffer_size_for(hash, c00_size.max(own_size), growth), callback);
+                }
                 continue;
             }
         }
-
-        let hash = Hash40::new(mlist_path.to_str().unwrap().strip_prefix("mods:/").unwrap());
 
         map.insert(hash, path.clone());
         unsafe {
@@ -249,13 +274,7 @@ extern "C" fn callback(hash: Hash40, ptr: *mut u8, size: usize, out_size: &mut u
     }
 
     unsafe {
-        let mut mlist = None;
-
-        if USE_CACHE {
-            if let Some(list) = (*DATA_MAP.data_ptr()).get(&hash) {
-                mlist = Some(list.clone());
-            }
-        }
+        let mut mlist = (*DATA_MAP.data_ptr()).get(&hash).cloned();
 
         let time = std::time::Instant::now();
         if mlist.is_none() {
@@ -277,9 +296,12 @@ extern "C" fn callback(hash: Hash40, ptr: *mut u8, size: usize, out_size: &mut u
             RECURSION_GUARD.store(false, Ordering::SeqCst);
             return false;
         };
-        let patch: BTreeMap<Hash40, MotionPatch> =
+        let mut patch: BTreeMap<Hash40, MotionPatch> =
             serde_yaml::from_str(std::fs::read_to_string(path.as_path()).unwrap().as_str())
                 .unwrap();
+        if let Some(motions) = (*MOVESET_MOTIONS.data_ptr()).get(&hash) {
+            patch.retain(|motion, _| motions.contains(motion));
+        }
         patch.apply(&mut source);
 
         let mut data = std::io::Cursor::new(vec![]);
@@ -338,9 +360,10 @@ extern "C" fn on_mod_fs_init(_: u32) {
     }
 }
 
-pub fn run(cache: bool) {
+pub fn run(cache: bool, shared_motions: &'static [&'static str]) {
     unsafe {
         USE_CACHE = cache;
+        SHARED_MOTIONS = shared_motions;
     }
 
     check_only_body("mods:/assist");
@@ -349,9 +372,10 @@ pub fn run(cache: bool) {
     check_all("mods:/fighter");
 }
 
-pub fn install(cache: bool) {
+pub fn install(cache: bool, shared_motions: &'static [&'static str]) {
     unsafe {
         USE_CACHE = cache;
+        SHARED_MOTIONS = shared_motions;
         arcrop_register_event_callback(1, on_mod_fs_init);
     }
 }
