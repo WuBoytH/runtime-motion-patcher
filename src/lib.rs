@@ -37,6 +37,9 @@ static DATA_MAP: Lazy<RwLock<HashMap<Hash40, Arc<MList>>>> =
 /// get the whole patch. Slots in this map are never in `DATA_MAP`.
 static MOVESET_MOTIONS: Lazy<RwLock<HashMap<Hash40, Vec<Hash40>>>> = Lazy::new(|| RwLock::new(HashMap::new()));
 
+/// Map of dionysus-based fighters' motion lists to the c00 list of the vanilla fighter they're based on.
+static BASE_LISTS: Lazy<RwLock<HashMap<Hash40, (Hash40, Arc<MList>)>>> = Lazy::new(|| RwLock::new(HashMap::new()));
+
 /// Motions that should be patched even in slots with their own moveset, unless
 /// the moveset's version of the motion differs from vanilla c00.
 static mut SHARED_MOTIONS: &[&str] = &[];
@@ -182,11 +185,13 @@ fn check_custom_fighters(path: &str) {
 
 fn install_for_custom_fighter(patch: &Arc<PathBuf>, body: &Path) {
     let c00_path = patch.parent().unwrap().strip_prefix("mods:/").unwrap().join("c00/motion_list.bin");
-    let cached = DATA_MAP.read().get(&Hash40::new(c00_path.to_str().unwrap())).cloned();
+    let c00_hash = Hash40::new(c00_path.to_str().unwrap());
+    let cached = DATA_MAP.read().get(&c00_hash).cloned();
     let Some(c00) = cached.or_else(|| motion_lib::open(Path::new("arc:/").join(&c00_path)).ok().map(Arc::new)) else {
         return;
     };
-    let growth = growth_for(patch);
+    // Leave room for the motions that other plugins added to the base fighter
+    let growth = growth_for(patch) + vanilla_size(c00_hash).unwrap_or(FALLBACK_BASE_SIZE);
 
     for entry in WalkDir::new(body).min_depth(1).max_depth(1) {
         let Ok(entry) = entry else {
@@ -195,6 +200,8 @@ fn install_for_custom_fighter(patch: &Arc<PathBuf>, body: &Path) {
 
         let mlist_path = entry.path().join("motion_list.bin");
         if let Ok(own) = motion_lib::open(&mlist_path) {
+            let hash = Hash40::new(mlist_path.to_str().unwrap().strip_prefix("mods:/").unwrap());
+            BASE_LISTS.write().insert(hash, (c00_hash, c00.clone()));
             install_moveset_slot(&mut MAP.write(), patch, &mlist_path, &own, &c00, None, growth);
         }
     }
@@ -352,17 +359,46 @@ fn install_for_all_costumes(path: PathBuf) {
     }
 }
 
+/// Other plugins can add motions through their own callbacks.
+fn add_missing_motions(source: &mut MList, loaded: MList) {
+    for (motion, data) in loaded.list {
+        source.list.entry(motion).or_insert(data);
+    }
+}
+
+/// Motions that other plugins added to a base fighter's list.
+unsafe fn motions_added_to_base(base: Hash40, c00: &MList) -> Option<MList> {
+    let mut data = vec![0u8; vanilla_size(base).unwrap_or(FALLBACK_BASE_SIZE)];
+    let mut size = 0usize;
+    if !arcrop_load_file(base, data.as_mut_ptr(), data.len(), &mut size) {
+        return None;
+    }
+    let mut loaded = motion_lib::read_stream(&mut std::io::Cursor::new(&data[..size])).ok()?;
+    loaded.list.retain(|motion, _| !c00.list.contains_key(motion));
+    Some(loaded)
+}
+
 extern "C" fn callback(hash: Hash40, ptr: *mut u8, size: usize, out_size: &mut usize) -> bool {
     static RECURSION_GUARD: AtomicBool = AtomicBool::new(false);
     if RECURSION_GUARD.swap(true, Ordering::SeqCst) {
-        return false;
+        // Returning false would make arcropolis skip the other plugins' callbacks too
+        return unsafe { arcrop_load_file(hash, ptr, size, out_size) };
     }
 
     unsafe {
-        let mut mlist = (*DATA_MAP.data_ptr()).get(&hash).cloned();
-
         let time = std::time::Instant::now();
-        if mlist.is_none() {
+        let mut source = if let Some(cached) = (*DATA_MAP.data_ptr()).get(&hash).cloned() {
+            let mut source = (*cached).clone();
+            let mut loaded_size = 0usize;
+            let loaded = arcrop_load_file(hash, ptr, size, &mut loaded_size)
+                .then(|| std::slice::from_raw_parts(ptr, loaded_size))
+                .and_then(|data| motion_lib::read_stream(&mut std::io::Cursor::new(data)).ok());
+            match loaded {
+                Some(loaded) => add_missing_motions(&mut source, loaded),
+                None => println!("[runtime-motion-patcher] Could not load {}, motions added by other plugins will be missing", hash),
+            }
+            source
+        } else {
             let mut base_out_size = 0usize;
 
             if !arcrop_load_file(hash, ptr, size, &mut base_out_size) {
@@ -377,10 +413,15 @@ extern "C" fn callback(hash: Hash40, ptr: *mut u8, size: usize, out_size: &mut u
                 motion_lib::open(format!("arc:/{hash}")).unwrap()
             };
             println!("Parsing original took {}s", time.elapsed().as_secs_f32());
-            mlist = Some(Arc::new(source));
-        }
+            source
+        };
 
-        let mut source = (*mlist.unwrap()).clone();
+        if let Some((base, c00)) = (*BASE_LISTS.data_ptr()).get(&hash) {
+            match motions_added_to_base(*base, c00) {
+                Some(added) => add_missing_motions(&mut source, added),
+                None => println!("[runtime-motion-patcher] Could not load {}, motions added by other plugins will be missing from {}", base, hash),
+            }
+        }
 
         let Some(path) = (*MAP.data_ptr()).get(&hash).cloned() else {
             RECURSION_GUARD.store(false, Ordering::SeqCst);
